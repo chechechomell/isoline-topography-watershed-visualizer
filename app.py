@@ -1,0 +1,567 @@
+#app.py 25101198 체 아담 하리스 빈 체 모하마드 슈크리
+
+import io
+from pathlib import Path
+import tempfile
+
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+import streamlit as st
+
+from contourgenerator import ContourGenerator
+from parser import DigitalElevationModelParser
+from watershedanalyzer import WatershedAnalyzer
+
+st.set_page_config(
+    page_title="Isoline Topography & Watershed Visualizer",
+    layout="wide",
+)
+
+st.title("Isoline Topography & Watershed Visualizer")
+st.caption(
+    "Explore terrain elevation contours and downhill water flow paths from 2D elevation grids, "
+    "point tables (CSV/TXT), or GeoTIFF elevation maps."
+)
+
+BAD_VALUES = {-9999.0, -9999, -32768.0, -32768}
+
+FILE_LAYOUTS = {
+    "2D Elevation Grid (Rows × Columns Table)": "matrix",
+    "Scattered Point Table (X, Y, Elevation Columns)": "tabular",
+}
+
+GRID_METHODS = {
+    "Smooth Distance Blending (IDW — best for sparse points)": "idw",
+    "Grid Cell Average (Binned — best for dense points)": "binned",
+}
+
+TERRAIN_PALETTES = {
+    "Terrain (Lowland Green to Mountain Brown/White)": "terrain",
+    "Viridis (Perceptual Blue-Green-Yellow)": "viridis",
+    "Cividis (Colorblind-Safe Navy-Olive-Yellow)": "cividis",
+    "Magma (Dark Purple-Red-Warm Cream)": "magma",
+}
+
+WATER_PALETTES = {
+    "Classic Water Blue (Light to Deep Blue)": "Blues",
+    "Purple-to-Blue (Soft Lilac to Deep Blue)": "PuBu",
+    "Green-to-Blue (Aqua-Green to Deep Blue)": "GnBu",
+    "Yellow-Green-Blue (Pale Lime to Deep Blue)": "YlGnBu",
+}
+
+
+def figure_to_png(figure, dpi=200):
+    memory_file = io.BytesIO()
+    figure.savefig(memory_file, format="png", dpi=dpi, bbox_inches="tight")
+    memory_file.seek(0)
+    return memory_file.getvalue()
+
+
+def fix_elevation_values(raw_values, nodata_value=None):
+    heights = np.asarray(raw_values, dtype=float)
+    if heights.ndim != 2:
+        raise ValueError(f"Expected a 2D elevation array, got shape {heights.shape}.")
+
+    bad_cells = ~np.isfinite(heights)
+    for bad in BAD_VALUES:
+        bad_cells |= np.isclose(heights, bad)
+    if nodata_value is not None and np.isfinite(nodata_value):
+        bad_cells |= np.isclose(heights, float(nodata_value))
+
+    if np.all(bad_cells):
+        raise ValueError("Elevation raster contains only NoData / invalid values.")
+
+    if np.any(bad_cells):
+        good_cells = heights[~bad_cells]
+        replacement = float(np.nanmedian(good_cells))
+        heights = np.where(bad_cells, replacement, heights)
+
+    return heights
+
+
+def read_tiff_elevation(tiff_bytes):
+    with tempfile.NamedTemporaryFile(delete=False, suffix=".tif") as temp_file:
+        temp_file.write(tiff_bytes)
+        tiff_path = temp_file.name
+
+    try:
+        try:
+            import rasterio
+
+            with rasterio.open(tiff_path) as raster:
+                band_one = raster.read(1).astype(float)
+                return fix_elevation_values(band_one, nodata_value=raster.nodata)
+        except ImportError:
+            pass
+
+        try:
+            import tifffile
+
+            image_data = tifffile.imread(tiff_path)
+            if image_data.ndim == 3:
+                image_data = image_data[0]
+            return fix_elevation_values(np.asarray(image_data, dtype=float))
+        except ImportError as err:
+            raise ImportError(
+                "GeoTIFF support requires `rasterio` (recommended) or `tifffile`. "
+                "Install with: pip install rasterio"
+            ) from err
+    finally:
+        Path(tiff_path).unlink(missing_ok=True)
+
+
+def points_to_elevation_grid(
+    table,
+    x_name,
+    y_name,
+    z_name,
+    nx=25,
+    ny=25,
+    method="idw",
+    power=2.0,
+):
+    points = table[[x_name, y_name, z_name]].copy()
+    for name in (x_name, y_name, z_name):
+        points[name] = pd.to_numeric(points[name], errors="coerce")
+
+    points = points.dropna()
+    points = points[~points[z_name].isin(BAD_VALUES)]
+
+    if points.empty:
+        raise ValueError("No valid numeric elevation rows remained after cleaning.")
+
+    xs = points[x_name].to_numpy(dtype=float)
+    ys = points[y_name].to_numpy(dtype=float)
+    zs = points[z_name].to_numpy(dtype=float)
+
+    if np.ptp(xs) == 0 or np.ptp(ys) == 0:
+        raise ValueError("Selected X or Y coordinates have zero spatial spread.")
+
+    if method == "binned":
+        x_bins = np.linspace(xs.min(), xs.max(), nx + 1)
+        y_bins = np.linspace(ys.min(), ys.max(), ny + 1)
+        col_idx = np.clip(np.digitize(xs, x_bins) - 1, 0, nx - 1)
+        row_idx = np.clip(np.digitize(ys, y_bins) - 1, 0, ny - 1)
+
+        total_height = np.zeros((ny, nx), dtype=float)
+        point_count = np.zeros((ny, nx), dtype=float)
+        np.add.at(total_height, (row_idx, col_idx), zs)
+        np.add.at(point_count, (row_idx, col_idx), 1.0)
+
+        binned_grid = np.full((ny, nx), np.nan, dtype=float)
+        filled_cells = point_count > 0
+        binned_grid[filled_cells] = total_height[filled_cells] / point_count[filled_cells]
+
+        if np.any(np.isnan(binned_grid)):
+            known_rows, known_cols = np.where(filled_cells)
+            known_heights = binned_grid[known_rows, known_cols]
+            empty_rows, empty_cols = np.where(np.isnan(binned_grid))
+            row_gap = empty_rows[:, None] - known_rows[None, :]
+            col_gap = empty_cols[:, None] - known_cols[None, :]
+            closest = np.argmin(col_gap * col_gap + row_gap * row_gap, axis=1)
+            binned_grid[empty_rows, empty_cols] = known_heights[closest]
+
+        return np.asarray(binned_grid, dtype=float)
+
+    x_line = np.linspace(xs.min(), xs.max(), nx)
+    y_line = np.linspace(ys.min(), ys.max(), ny)
+    mesh_x, mesh_y = np.meshgrid(x_line, y_line)
+
+    x_diff = mesh_x.ravel()[:, None] - xs[None, :]
+    y_diff = mesh_y.ravel()[:, None] - ys[None, :]
+    squared_dist = x_diff * x_diff + y_diff * y_diff
+
+    on_point = squared_dist == 0.0
+    result = np.empty(x_diff.shape[0], dtype=float)
+    touches_point = np.any(on_point, axis=1)
+
+    if np.any(touches_point):
+        result[touches_point] = zs[np.argmax(on_point[touches_point], axis=1)]
+
+    if not np.all(touches_point):
+        others = ~touches_point
+        inverse_weights = 1.0 / (squared_dist[others] ** (power / 2.0))
+        result[others] = (inverse_weights @ zs) / np.sum(inverse_weights, axis=1)
+
+    return result.reshape((ny, nx))
+
+
+def find_column_index(column_names, wanted_names, backup_index=0):
+    for wanted in wanted_names:
+        if wanted in column_names:
+            return column_names.index(wanted)
+    return min(backup_index, max(len(column_names) - 1, 0))
+
+
+def copy_value(from_key, to_key):
+    st.session_state[to_key] = st.session_state[from_key]
+
+
+def linked_input(
+    title,
+    low,
+    high,
+    start_value,
+    prefix,
+    step=1,
+    note=None,
+):
+    box_key = f"{prefix}_num"
+    bar_key = f"{prefix}_sld"
+
+    safe_start = int(np.clip(start_value, low, high))
+    if box_key not in st.session_state:
+        st.session_state[box_key] = safe_start
+    if bar_key not in st.session_state:
+        st.session_state[bar_key] = safe_start
+
+    st.session_state[box_key] = int(np.clip(st.session_state[box_key], low, high))
+    st.session_state[bar_key] = int(np.clip(st.session_state[bar_key], low, high))
+
+    st.caption(f"**{title}** (`{low}` – `{high}`)")
+    if note:
+        st.caption(note)
+
+    left_col, right_col = st.columns([2, 3])
+    with left_col:
+        st.number_input(
+            f"{title} exact",
+            min_value=low,
+            max_value=high,
+            step=step,
+            key=box_key,
+            label_visibility="collapsed",
+            on_change=copy_value,
+            args=(box_key, bar_key),
+        )
+    with right_col:
+        st.slider(
+            f"{title} slider",
+            min_value=low,
+            max_value=high,
+            step=step,
+            key=bar_key,
+            label_visibility="collapsed",
+            on_change=copy_value,
+            args=(bar_key, box_key),
+        )
+
+    return int(st.session_state[box_key])
+
+
+with st.sidebar:
+    st.header("1. Elevation Data")
+    user_file = st.file_uploader(
+        "Upload DEM CSV, TXT, or GeoTIFF",
+        type=["csv", "txt", "tif", "tiff"],
+        help="Upload a 2D elevation grid, a table with X/Y/Elevation columns, or a GeoTIFF (.tif/.tiff) file.",
+    )
+
+    extension = Path(user_file.name).suffix.lower() if user_file is not None else ""
+    is_tiff = extension in {".tif", ".tiff"}
+
+    layout_choice = "matrix"
+    separator = ","
+    point_settings = {}
+
+    if not is_tiff:
+        default_layout = 1 if extension == ".csv" else 0
+        layout_label = st.radio(
+            "How is your CSV/TXT organized?",
+            list(FILE_LAYOUTS.keys()),
+            index=default_layout,
+            help="Choose 2D Grid if numbers are already laid out as rows and columns, or Point Table if there are separate X, Y, and Elevation columns.",
+        )
+        layout_choice = FILE_LAYOUTS[layout_label]
+
+        if layout_choice == "matrix":
+            separator = st.text_input(
+                "Value separator (delimiter)",
+                value=",",
+                help="Character separating numbers in each row, such as ',' for CSV or ' ' / '\\t' for space/tab-separated text.",
+            )
+        elif user_file is not None:
+            user_file.seek(0)
+            table_preview = pd.read_csv(user_file)
+            column_list = list(table_preview.columns)
+
+            st.subheader("Point Table to Grid Settings")
+            x_choice = st.selectbox(
+                "Horizontal coordinate column (X)",
+                column_list,
+                index=find_column_index(column_list, ["CoordX", "longitude", "lon", "x"], 0),
+            )
+            y_choice = st.selectbox(
+                "Vertical coordinate column (Y)",
+                column_list,
+                index=find_column_index(column_list, ["CoordY", "latitude", "lat", "y"], 1),
+            )
+            z_choice = st.selectbox(
+                "Elevation / height column (Z)",
+                column_list,
+                index=find_column_index(
+                    column_list,
+                    [
+                        "water_surface_elevation_NAVD88",
+                        "water_surface_elevation_WGS84",
+                        "elevation",
+                        "z",
+                    ],
+                    min(2, len(column_list) - 1),
+                ),
+            )
+            width_cells = st.slider(
+                "Grid width (columns across X)",
+                min_value=10,
+                max_value=80,
+                value=25,
+                step=5,
+                help="More columns give finer detail but take slightly longer to compute.",
+            )
+            height_cells = st.slider(
+                "Grid height (rows across Y)",
+                min_value=10,
+                max_value=80,
+                value=25,
+                step=5,
+                help="More rows give finer detail but take slightly longer to compute.",
+            )
+            method_label = st.selectbox(
+                "How should points be turned into a grid?",
+                list(GRID_METHODS.keys()),
+                index=0,
+                help="IDW blends nearby points smoothly; Binned averages points that fall inside each cell.",
+            )
+            chosen_method = GRID_METHODS[method_label]
+
+            point_settings = {
+                "table": table_preview,
+                "x_name": x_choice,
+                "y_name": y_choice,
+                "z_name": z_choice,
+                "nx": width_cells,
+                "ny": height_cells,
+                "method": chosen_method,
+            }
+
+    st.header("2. Contour Map Style")
+    fill_bands = st.checkbox(
+        "Color-fill elevation bands",
+        value=True,
+        help="Shade regions between contour lines instead of showing contour lines alone.",
+    )
+    spacing_choice = st.radio(
+        "Contour spacing",
+        ["Automatic number of bands", "Fixed elevation step"],
+        index=0,
+        help="Automatic divides the elevation range evenly; Fixed step draws contours at exact height intervals.",
+    )
+    use_fixed_step = spacing_choice == "Fixed elevation step"
+    step_size = st.number_input(
+        "Elevation step between lines",
+        min_value=0.05,
+        value=10.0,
+        step=0.5,
+        help="Vertical elevation difference between adjacent contour lines when using a fixed step.",
+    )
+    band_count = st.slider(
+        "Number of contour levels",
+        min_value=4,
+        max_value=20,
+        value=8,
+        help="Controls how many contour bands/lines are drawn automatically.",
+    )
+    terrain_label = st.selectbox(
+        "Elevation color scheme",
+        list(TERRAIN_PALETTES.keys()),
+        index=0,
+        help="Choose a color palette that fits your terrain or visual preference.",
+    )
+    terrain_palette = TERRAIN_PALETTES[terrain_label]
+
+    st.header("3. Water Flow Map Style")
+    lines_on_flow = st.checkbox(
+        "Overlay elevation contour lines",
+        value=True,
+        help="Draw elevation lines over the flow map to see how water follows slopes.",
+    )
+    numbers_in_cells = st.checkbox(
+        "Show flow count numbers in cells",
+        value=False,
+        help="Print contributing cell counts inside each grid square. Best on small grids (under 15×15) to avoid overlapping text.",
+    )
+    water_label = st.selectbox(
+        "Flow accumulation color scheme",
+        list(WATER_PALETTES.keys()),
+        index=1,
+        help="Lighter colors show minor flow; darker colors highlight major accumulation paths.",
+    )
+    water_palette = WATER_PALETTES[water_label]
+
+
+loader = DigitalElevationModelParser("data/sample_dem.csv")
+elevation = None
+demo_mode = False
+
+try:
+    if user_file is not None and is_tiff:
+        full_raster = read_tiff_elevation(user_file.getvalue())
+        total_rows, total_cols = full_raster.shape
+
+        with st.sidebar:
+            st.subheader("GeoTIFF Crop & Stride")
+            st.caption(f"Full raster size: `{total_rows} rows × {total_cols} cols`")
+
+            row_from = linked_input(
+                "Row Start (Top Crop)",
+                0,
+                max(total_rows - 1, 0),
+                0,
+                "gt_r_start",
+                note="First row index to include.",
+            )
+            row_to = linked_input(
+                "Row End (Bottom Crop)",
+                min(row_from + 1, total_rows),
+                total_rows,
+                min(total_rows, row_from + 80),
+                "gt_r_end",
+                note="Last row index (exclusive) to include.",
+            )
+            col_from = linked_input(
+                "Column Start (Left Crop)",
+                0,
+                max(total_cols - 1, 0),
+                0,
+                "gt_c_start",
+                note="First column index to include.",
+            )
+            col_to = linked_input(
+                "Column End (Right Crop)",
+                min(col_from + 1, total_cols),
+                total_cols,
+                min(total_cols, col_from + 80),
+                "gt_c_end",
+                note="Last column index (exclusive) to include.",
+            )
+            skip = linked_input(
+                "Stride (Skip Every Nth Pixel)",
+                1,
+                max(1, min(100, max(total_rows, total_cols))),
+                1,
+                "gt_stride",
+                note="1 keeps every pixel; higher values sample every Nth row/column for faster rendering.",
+            )
+
+            new_height = len(range(row_from, row_to, skip))
+            new_width = len(range(col_from, col_to, skip))
+            st.info(f"Analyzed grid size: **`{new_height} × {new_width}`** cells")
+
+        if row_to <= row_from or col_to <= col_from:
+            st.error("Row and column end values must be greater than start values.")
+            st.stop()
+
+        elevation = full_raster[row_from:row_to:skip, col_from:col_to:skip]
+        loader.filePath = user_file.name
+        loader.elevationGrid = elevation
+    elif user_file is not None and layout_choice == "tabular" and point_settings:
+        elevation = points_to_elevation_grid(**point_settings)
+        loader.filePath = user_file.name
+        loader.elevationGrid = elevation
+    elif user_file is not None:
+        with tempfile.NamedTemporaryFile(delete=False, suffix=extension or ".csv") as temp_file:
+            temp_file.write(user_file.getvalue())
+            saved_path = temp_file.name
+        loader = DigitalElevationModelParser(saved_path)
+        elevation = loader.load_elevation_grid(fileDelimiter=separator)
+        Path(saved_path).unlink(missing_ok=True)
+    else:
+        demo_mode = True
+        demo_path = Path("data/sample_dem.csv")
+        if demo_path.exists():
+            loader = DigitalElevationModelParser(str(demo_path))
+            elevation = loader.load_elevation_grid(fileDelimiter=separator)
+        else:
+            elevation = np.array(
+                [
+                    [100, 105, 120, 110],
+                    [95, 150, 180, 115],
+                    [90, 130, 140, 100],
+                    [85, 88, 92, 95],
+                ],
+                dtype=float,
+            )
+            loader.elevationGrid = elevation
+except Exception as error:
+    st.error(f"Failed to prepare elevation grid: {error}")
+    st.stop()
+
+if elevation is None:
+    st.error("Could not load elevation grid. Please check your file format, separator, or column selection.")
+    st.stop()
+
+if demo_mode:
+    st.info("Showing built-in sample terrain. Upload a CSV, TXT, or GeoTIFF file in the sidebar to analyze your own data.")
+
+summary = loader.calculate_terrain_statistics()
+file_stem = Path(user_file.name).stem if user_file is not None else "sample_dem"
+
+m1, m2, m3, m4, m5 = st.columns(5)
+m1.metric("Grid Size", f"{elevation.shape[0]} × {elevation.shape[1]}")
+m2.metric("Lowest Elevation", f"{summary['minElevation']:.2f}")
+m3.metric("Highest Elevation", f"{summary['maxElevation']:.2f}")
+m4.metric("Average Elevation", f"{summary['meanElevation']:.2f}")
+m5.metric("Local Peaks", int(summary["peakCount"]))
+
+contour_tab, flow_tab, table_tab = st.tabs(
+    ["Elevation Contours", "Water Flow & Drainage", "Elevation & Flow Tables"]
+)
+
+with contour_tab:
+    contour_maker = ContourGenerator(elevation)
+    contour_figure = contour_maker.plot_isolines(
+        levels=None if use_fixed_step else band_count,
+        interval=step_size if use_fixed_step else None,
+        cmap=terrain_palette,
+        filled=fill_bands,
+        title="2D Topographic Isolines",
+        show=False,
+    )
+    st.pyplot(contour_figure)
+    st.download_button(
+        label="Download Contour Map (PNG)",
+        data=figure_to_png(contour_figure),
+        file_name=f"{file_stem}_contours.png",
+        mime="image/png",
+    )
+    plt.close(contour_figure)
+
+with flow_tab:
+    water_tool = WatershedAnalyzer(elevation)
+    direction_grid = water_tool.compute_flow_direction()
+    accumulation_grid = water_tool.compute_flow_accumulation(direction_grid)
+    flow_figure = water_tool.plot_flow_accumulation(
+        flowAccumulation=accumulation_grid,
+        flowDirection=direction_grid,
+        cmap=water_palette,
+        showContours=lines_on_flow,
+        showValues=numbers_in_cells,
+        show=False,
+    )
+    st.pyplot(flow_figure)
+    st.download_button(
+        label="Download Flow Accumulation Map (PNG)",
+        data=figure_to_png(flow_figure),
+        file_name=f"{file_stem}_flow_accumulation.png",
+        mime="image/png",
+    )
+    plt.close(flow_figure)
+
+with table_tab:
+    st.subheader("Elevation Grid")
+    st.dataframe(elevation)
+    st.subheader("Steepest-Descent Flow Direction (1–8, 0 = Sink / Flat)")
+    st.dataframe(direction_grid)
+    st.subheader("Flow Accumulation (Contributing Cells)")
+    st.dataframe(accumulation_grid)
