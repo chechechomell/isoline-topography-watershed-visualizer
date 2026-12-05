@@ -1,6 +1,7 @@
 #app.py 25101198 체 아담 하리스 빈 체 모하마드 슈크리
 
 import io
+import math
 from pathlib import Path
 import tempfile
 
@@ -57,7 +58,6 @@ def figure_to_png(figure, dpi=200):
     memory_file.seek(0)
     return memory_file.getvalue()
 
-
 def fix_elevation_values(raw_values, nodata_value=None):
     heights = np.asarray(raw_values, dtype=float)
     if heights.ndim != 2:
@@ -79,7 +79,6 @@ def fix_elevation_values(raw_values, nodata_value=None):
 
     return heights
 
-
 def read_tiff_elevation(tiff_bytes):
     with tempfile.NamedTemporaryFile(delete=False, suffix=".tif") as temp_file:
         temp_file.write(tiff_bytes)
@@ -91,7 +90,7 @@ def read_tiff_elevation(tiff_bytes):
 
             with rasterio.open(tiff_path) as raster:
                 band_one = raster.read(1).astype(float)
-                return fix_elevation_values(band_one, nodata_value=raster.nodata)
+                return fix_elevation_values(band_one, nodata_value=raster.nodata), raster.transform, raster.crs
         except ImportError:
             pass
 
@@ -101,7 +100,7 @@ def read_tiff_elevation(tiff_bytes):
             image_data = tifffile.imread(tiff_path)
             if image_data.ndim == 3:
                 image_data = image_data[0]
-            return fix_elevation_values(np.asarray(image_data, dtype=float))
+                return fix_elevation_values(np.asarray(image_data, dtype=float)), None, None
         except ImportError as err:
             raise ImportError(
                 "GeoTIFF support requires `rasterio` (recommended) or `tifffile`. "
@@ -109,7 +108,6 @@ def read_tiff_elevation(tiff_bytes):
             ) from err
     finally:
         Path(tiff_path).unlink(missing_ok=True)
-
 
 def points_to_elevation_grid(
     table,
@@ -186,6 +184,67 @@ def points_to_elevation_grid(
 
     return result.reshape((ny, nx))
 
+def zoom_for_span(span_degrees):
+    if span_degrees <= 0:
+        return 15
+    zoom_guess = math.log2(1125.0 / span_degrees)
+    return int(np.clip(math.floor(zoom_guess), 3, 18))
+
+def build_map_info(lons, lats):
+    lons = np.asarray(lons, dtype=float)
+    lats = np.asarray(lats, dtype=float)
+    if lons.size == 0 or not (np.all(np.isfinite(lons)) and np.all(np.isfinite(lats))):
+        return None
+    if lats.min() < -90 or lats.max() > 90 or lons.min() < -180 or lons.max() > 180:
+        return None
+
+    center_lat = float((lats.min() + lats.max()) / 2.0)
+    center_lon = float((lons.min() + lons.max()) / 2.0)
+    span = float(max(lons.max() - lons.min(), lats.max() - lats.min()))
+    zoom = zoom_for_span(span)
+    link = (
+        "https://www.google.com/maps/@?api=1&map_action=map"
+        f"&center={center_lat:.6f},{center_lon:.6f}&zoom={zoom}&basemap=terrain"
+    )
+    return {"lat": center_lat, "lon": center_lon, "zoom": zoom, "link": link}
+
+def raster_map_info(transform, crs, row_from, row_to, col_from, col_to):
+    if transform is None or crs is None:
+        return None
+    try:
+        from rasterio.warp import transform as warp_points
+    except ImportError:
+        return None
+
+    try:
+        corner_cols = [col_from, col_to, col_from, col_to]
+        corner_rows = [row_from, row_from, row_to, row_to]
+        corner_xs = []
+        corner_ys = []
+        for corner_col, corner_row in zip(corner_cols, corner_rows):
+            map_x, map_y = transform * (corner_col, corner_row)
+            corner_xs.append(map_x)
+            corner_ys.append(map_y)
+        lons, lats = warp_points(crs, "EPSG:4326", corner_xs, corner_ys)
+        return build_map_info(lons, lats)
+    except Exception:
+        return None
+
+def point_table_map_info(table, x_name, y_name, z_name, lat_name, lon_name):
+    if lat_name is None or lon_name is None:
+        return None
+
+    used_names = list(dict.fromkeys([x_name, y_name, z_name, lat_name, lon_name]))
+    used = table[used_names].copy()
+    for name in used_names:
+        used[name] = pd.to_numeric(used[name], errors="coerce")
+
+    used = used.dropna()
+    used = used[~used[z_name].isin(BAD_VALUES)]
+    if used.empty:
+        return None
+
+    return build_map_info(used[lon_name].to_numpy(), used[lat_name].to_numpy())
 
 def find_column_index(column_names, wanted_names, backup_index=0):
     for wanted in wanted_names:
@@ -193,10 +252,8 @@ def find_column_index(column_names, wanted_names, backup_index=0):
             return column_names.index(wanted)
     return min(backup_index, max(len(column_names) - 1, 0))
 
-
 def copy_value(from_key, to_key):
     st.session_state[to_key] = st.session_state[from_key]
-
 
 def linked_input(
     title,
@@ -249,7 +306,6 @@ def linked_input(
 
     return int(st.session_state[box_key])
 
-
 with st.sidebar:
     st.header("1. Elevation Data")
     user_file = st.file_uploader(
@@ -264,6 +320,7 @@ with st.sidebar:
     layout_choice = "matrix"
     separator = ","
     point_settings = {}
+    map_columns = {"lat_name": None, "lon_name": None}
 
     if not is_tiff:
         default_layout = 1 if extension == ".csv" else 0
@@ -334,7 +391,23 @@ with st.sidebar:
                 help="IDW blends nearby points smoothly; Binned averages points that fall inside each cell.",
             )
             chosen_method = GRID_METHODS[method_label]
+            lat_options = ["(none)"] + column_list
 
+            lat_choice = st.selectbox(
+                "Latitude column (for the Google Maps link)",
+                lat_options,
+                index=find_column_index(lat_options, ["latitude", "lat"], 0),
+                help="Optional. Pick (none) if your table has no latitude/longitude columns.",
+            )
+            lon_choice = st.selectbox(
+                "Longitude column (for the Google Maps link)",
+                lat_options,
+                index=find_column_index(lat_options, ["longitude", "lon", "lng"], 0),
+            )
+            map_columns = {
+                "lat_name": None if lat_choice == "(none)" else lat_choice,
+                "lon_name": None if lon_choice == "(none)" else lon_choice,
+            }
             point_settings = {
                 "table": table_preview,
                 "x_name": x_choice,
@@ -424,14 +497,14 @@ with st.sidebar:
         help="Finds all cells that drain uphill into the chosen outlet point.",
     )
 
-
 loader = DigitalElevationModelParser("data/sample_dem.csv")
 elevation = None
 demo_mode = False
+map_info = None
 
 try:
     if user_file is not None and is_tiff:
-        full_raster = read_tiff_elevation(user_file.getvalue())
+        full_raster, tiff_transform, tiff_crs = read_tiff_elevation(user_file.getvalue())
         total_rows, total_cols = full_raster.shape
 
         with st.sidebar:
@@ -488,12 +561,23 @@ try:
             st.stop()
 
         elevation = full_raster[row_from:row_to:skip, col_from:col_to:skip]
+        map_info = raster_map_info(tiff_transform, tiff_crs, row_from, row_to, col_from, col_to)
         loader.filePath = user_file.name
         loader.elevationGrid = elevation
+
     elif user_file is not None and layout_choice == "tabular" and point_settings:
         elevation = points_to_elevation_grid(**point_settings)
+        map_info = point_table_map_info(
+            point_settings["table"],
+            point_settings["x_name"],
+            point_settings["y_name"],
+            point_settings["z_name"],
+            map_columns["lat_name"],
+            map_columns["lon_name"],
+        )
         loader.filePath = user_file.name
         loader.elevationGrid = elevation
+
     elif user_file is not None:
         with tempfile.NamedTemporaryFile(delete=False, suffix=extension or ".csv") as temp_file:
             temp_file.write(user_file.getvalue())
@@ -501,6 +585,7 @@ try:
         loader = DigitalElevationModelParser(saved_path)
         elevation = loader.load_elevation_grid(fileDelimiter=separator)
         Path(saved_path).unlink(missing_ok=True)
+
     else:
         demo_mode = True
         demo_path = Path("data/sample_dem.csv")
@@ -538,6 +623,15 @@ m2.metric("Lowest Elevation", f"{summary['minElevation']:.2f}")
 m3.metric("Highest Elevation", f"{summary['maxElevation']:.2f}")
 m4.metric("Average Elevation", f"{summary['meanElevation']:.2f}")
 m5.metric("Local Peaks", int(summary["peakCount"]))
+
+if map_info is not None:
+    link_col, note_col = st.columns([1, 3])
+    link_col.link_button("Open area in Google Maps", map_info["link"])
+    note_col.caption(
+        f"Map center: `{map_info['lat']:.5f}, {map_info['lon']:.5f}` (zoom {map_info['zoom']}). Opens in a new tab."
+    )
+elif user_file is not None:
+    st.caption("A Google Maps link needs a GeoTIFF or a point table with latitude and longitude columns.")
 
 contour_tab, flow_tab, table_tab = st.tabs(
     ["Elevation Contours", "Water Flow & Drainage", "Elevation & Flow Tables"]
