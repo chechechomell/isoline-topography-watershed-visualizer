@@ -4,6 +4,7 @@ from pathlib import Path
 import numpy as np
 import matplotlib.pyplot as plt
 from matplotlib.colors import LogNorm
+from matplotlib.lines import Line2D
 
 from parser import DigitalElevationModelParser
 
@@ -174,6 +175,158 @@ class WatershedAnalyzer:
             plt.show()
 
         return accumulationFigure
+
+    def extract_stream_network(self, flow_accumulation, threshold=None, quantile=0.90):
+        flow_values = np.asarray(flow_accumulation, dtype=float)
+        if flow_values.size == 0:
+            return np.zeros_like(flow_values, dtype=bool)
+
+        if threshold is None:
+            limit = float(np.quantile(flow_values, np.clip(quantile, 0.0, 1.0)))
+        else:
+            limit = float(threshold)
+
+        final_limit = max(limit, 2.0) if np.max(flow_values) >= 2.0 else limit
+        return flow_values >= final_limit
+
+    def find_pour_points(self, flow_accumulation, flow_direction, top_n=3, min_accumulation=2.0):
+        flow_values = np.asarray(flow_accumulation, dtype=float)
+        direction_codes = np.asarray(flow_direction, dtype=int)
+        row_count, col_count = flow_values.shape
+
+        edge_cells = np.zeros((row_count, col_count), dtype=bool)
+        edge_cells[0, :] = True
+        edge_cells[-1, :] = True
+        edge_cells[:, 0] = True
+        edge_cells[:, -1] = True
+
+        sink_cells = direction_codes == 0
+        possible_cells = (edge_cells | sink_cells) & (flow_values >= float(min_accumulation))
+
+        found_rows, found_cols = np.where(possible_cells)
+        if len(found_rows) == 0:
+            return []
+
+        flow_scores = flow_values[found_rows, found_cols]
+        ranking = np.argsort(-flow_scores)
+
+        results = []
+        for pick in ranking[: max(1, int(top_n))]:
+            row_pos = int(found_rows[pick])
+            col_pos = int(found_cols[pick])
+            results.append(
+                {
+                    "row": row_pos,
+                    "col": col_pos,
+                    "accumulation": float(flow_values[row_pos, col_pos]),
+                    "kind": "Sink / Basin Low" if sink_cells[row_pos, col_pos] else "Grid Edge Outlet",
+                }
+            )
+        return results
+
+    def delineate_watershed(self, flow_direction, outlet_row, outlet_col):
+        direction_codes = np.asarray(flow_direction, dtype=int)
+        row_count, col_count = direction_codes.shape
+
+        if not (0 <= outlet_row < row_count and 0 <= outlet_col < col_count):
+            raise ValueError("Outlet coordinates are outside grid bounds.")
+
+        in_basin = np.zeros((row_count, col_count), dtype=bool)
+        in_basin[outlet_row, outlet_col] = True
+        to_visit = [(int(outlet_row), int(outlet_col))]
+
+        while to_visit:
+            now_row, now_col = to_visit.pop()
+
+            for row_shift in (-1, 0, 1):
+                for col_shift in (-1, 0, 1):
+                    if row_shift == 0 and col_shift == 0:
+                        continue
+                    next_row, next_col = now_row + row_shift, now_col + col_shift
+                    if not (0 <= next_row < row_count and 0 <= next_col < col_count) or in_basin[next_row, next_col]:
+                        continue
+
+                    direction = int(direction_codes[next_row, next_col])
+                    move = D8_CODE_TO_OFFSET.get(direction)
+                    if move is not None and (next_row + move[0] == now_row) and (next_col + move[1] == now_col):
+                        in_basin[next_row, next_col] = True
+                        to_visit.append((next_row, next_col))
+
+        return in_basin    
+
+    def overlay_drainage_features(
+        self,
+        fig,
+        stream_mask=None,
+        pour_points=None,
+        watershed_mask=None,
+    ):
+        plot_area = fig.axes[0] if fig.axes else fig.add_subplot(111)
+        has_basin = watershed_mask is not None and np.any(watershed_mask)
+        has_streams = stream_mask is not None and np.any(stream_mask)
+
+        if has_basin:
+            padded_mask = np.pad(watershed_mask.astype(float), 1, constant_values=0.0)
+            padded_x = np.arange(-1, watershed_mask.shape[1] + 1)
+            padded_y = np.arange(-1, watershed_mask.shape[0] + 1)
+            plot_area.contour(
+                padded_x,
+                padded_y,
+                padded_mask,
+                levels=[0.5],
+                colors=["#ff7b00"],
+                linewidths=2.0,
+                linestyles="--",
+                zorder=4,
+            )
+
+        if has_streams:
+            stream_rows, stream_cols = np.where(stream_mask)
+            plot_area.scatter(
+                stream_cols,
+                stream_rows,
+                c="#00e5ff",
+                s=90,
+                marker="s",
+                edgecolors="none",
+                alpha=0.85,
+                zorder=5,
+                label="Major Drainage Channel",
+            )
+
+        if pour_points:
+            outlet_rows = [point["row"] for point in pour_points]
+            outlet_cols = [point["col"] for point in pour_points]
+            plot_area.scatter(
+                outlet_cols,
+                outlet_rows,
+                c="#ff1744",
+                s=50,
+                marker="*",
+                edgecolors="black",
+                linewidths=0.6,
+                zorder=6,
+                label="Pour Point / Outlet",
+            )
+
+        if has_streams or pour_points or has_basin:
+            legend_items, legend_names = plot_area.get_legend_handles_labels()
+            if has_basin:
+                legend_items.append(Line2D([0], [0], color="#ff7b00", linewidth=2.0, linestyle="--"))
+                legend_names.append("Upstream Watershed")
+            if legend_names:
+                plot_area.legend(
+                    legend_items,
+                    legend_names,
+                    loc="upper center",
+                    frameon=True,
+                    facecolor="white",
+                    framealpha=0.85,
+                    bbox_to_anchor=(0.5, -0.18),
+                    ncol=3
+)
+
+        return fig
 
 
 if __name__ == "__main__":

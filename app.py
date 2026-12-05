@@ -399,6 +399,31 @@ with st.sidebar:
     )
     water_palette = WATER_PALETTES[water_label]
 
+    st.subheader("Drainage & Basin Extraction")
+    show_streams = st.checkbox(
+        "Highlight major drainage channels",
+        value=True,
+        help="Highlights high-accumulation cells where flow concentrates into streams or gullies.",
+    )
+    stream_quantile = st.slider(
+        "Stream channel selectivity (top %)",
+        min_value=50,
+        max_value=99,
+        value=90,
+        step=1,
+        help="Higher values show only the strongest main channels; lower values include smaller tributaries.",
+    )
+    show_pour_points = st.checkbox(
+        "Mark outlet / pour points",
+        value=True,
+        help="Marks high-flow exit cells along the grid border or internal sinks.",
+    )
+    trace_basin = st.checkbox(
+        "Trace upstream watershed for selected outlet",
+        value=True,
+        help="Finds all cells that drain uphill into the chosen outlet point.",
+    )
+
 
 loader = DigitalElevationModelParser("data/sample_dem.csv")
 elevation = None
@@ -541,6 +566,44 @@ with flow_tab:
     water_tool = WatershedAnalyzer(elevation)
     direction_grid = water_tool.compute_flow_direction()
     accumulation_grid = water_tool.compute_flow_accumulation(direction_grid)
+
+    stream_mask = (
+        water_tool.extract_stream_network(
+            accumulation_grid, quantile=stream_quantile / 100.0
+        )
+        if show_streams
+        else None
+    )
+    pour_points = (
+        water_tool.find_pour_points(accumulation_grid, direction_grid, top_n=5)
+        if (show_pour_points or trace_basin)
+        else []
+    )
+
+    selected_outlet = None
+    watershed_mask = None
+    if trace_basin and pour_points:
+        outlet_labels = [
+            f"#{i + 1}: ({pt['row']}, {pt['col']}) — {pt['kind']} [acc={pt['accumulation']:.0f}]"
+            for i, pt in enumerate(pour_points)
+        ]
+        chosen_idx = st.selectbox(
+            "Choose an outlet / pour point to delineate its upstream basin",
+            range(len(pour_points)),
+            format_func=lambda i: outlet_labels[i],
+        )
+        selected_outlet = pour_points[chosen_idx]
+        watershed_mask = water_tool.delineate_watershed(
+            direction_grid, selected_outlet["row"], selected_outlet["col"]
+        )
+        basin_cells = int(np.sum(watershed_mask))
+        basin_pct = 100.0 * basin_cells / max(watershed_mask.size, 1)
+        st.caption(
+            f"Upstream basin covers **{basin_cells}** cells (**{basin_pct:.1f}%** of current grid) draining to row `{selected_outlet['row']}`, col `{selected_outlet['col']}`."
+        )
+    elif trace_basin and not pour_points:
+        st.caption("No multi-cell border/sink outlets found on this slice yet.")
+
     flow_figure = water_tool.plot_flow_accumulation(
         flowAccumulation=accumulation_grid,
         flowDirection=direction_grid,
@@ -549,11 +612,17 @@ with flow_tab:
         showValues=numbers_in_cells,
         show=False,
     )
+    flow_figure = water_tool.overlay_drainage_features(
+        flow_figure,
+        stream_mask=stream_mask,
+        pour_points=pour_points if show_pour_points else None,
+        watershed_mask=watershed_mask,
+    )
     st.pyplot(flow_figure)
     st.download_button(
-        label="Download Flow Accumulation Map (PNG)",
+        label="Download Flow & Drainage Map (PNG)",
         data=figure_to_png(flow_figure),
-        file_name=f"{file_stem}_flow_accumulation.png",
+        file_name=f"{file_stem}_flow_drainage.png",
         mime="image/png",
     )
     plt.close(flow_figure)
