@@ -100,6 +100,8 @@ Your browser opens at `http://localhost:8501`. With no file uploaded, the app sh
 | **Number of contour levels** | How many lines or bands in automatic mode (4 to 20). | More levels = more detail. |
 | **Elevation color scheme** | Color palette for the map. | *Cividis* is colorblind-safe. |
 
+![Sidebar 2. Contour map style](assets/screenshots/sidebar_2.png)
+
 | Color-fill turned ON | Color-fill turned OFF |
 |---|---|
 | ![Color-fill on](assets/exports/contours_filled.png) | ![Color-fill off](assets/exports/contours_lines.png) |
@@ -112,6 +114,8 @@ Your browser opens at `http://localhost:8501`. With no file uploaded, the app sh
 | **Show flow count numbers in cells** | Prints each cell's accumulation number. | Only readable on small grids (under about 15×15). |
 | **Flow accumulation color scheme** | Palette for the flow map. | Darker always means more water. |
 
+![Sidebar 3. Water flow map style](assets/screenshots/sidebar_3.png)
+
 ### 4. Drainage & Basin Extraction
 
 | Control | What it does | Tip |
@@ -120,6 +124,8 @@ Your browser opens at `http://localhost:8501`. With no file uploaded, the app sh
 | **Stream channel selectivity (top %)** | Keeps only cells above this percentile of flow (50 to 99). | Higher = only main channels; lower = small tributaries too. |
 | **Mark outlet / pour points** | Shows red stars at the top 5 outlet candidates (map edge or low spots). | |
 | **Trace upstream watershed** | Pick an outlet from the dropdown to outline its watershed with an orange dashed line. The app reports how many cells it covers and what percent of the grid that is. | Try each outlet in the dropdown and compare. |
+
+![Sidebar 4. Drainage and Basin Extraction](assets/screenshots/sidebar_4.png)
 
 | Stream channel selectivity 60% | Stream channel selectivity 95% |
 |---|---|
@@ -263,6 +269,10 @@ The **Flow Direction** table uses codes 1 to 8 clockwise from north (1 = N, 2 = 
 
 ![Water flow explanation](assets/screenshots/waterflow_explanation.png)
 
+The 'Show Flow Count Numbers' feature which can be turned on at the sidebar will show a number in every square showing how many squares drain through it, itself included, so you can read the exact amount of water collecting there instead of guessing from the shade of blue.
+
+![Show flow count numbers](assets/exports/show_flow_count_numbers.png)
+
 ## Troubleshooting
 
 | Problem | Fix |
@@ -340,6 +350,7 @@ Topographic mapping and hydrological analysis are fundamental parts of geographi
 
 ### Project Classes & Methods
 ![Project Classes and Methods](assets/mindmaps/classes_and_methods.png)
+![Project Classes and Methods for App.py](assets/mindmaps/classes_and_methods_apppy.png)
 
 ### File Directory & Structure
 ![File Directory and Structure](assets/mindmaps/file_directory.png)
