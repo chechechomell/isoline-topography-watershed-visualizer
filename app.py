@@ -306,6 +306,104 @@ def linked_input(
 
     return int(st.session_state[box_key])
 
+def parse_lat_lon(text):
+    pieces = text.replace(",", " ").split()
+    if len(pieces) != 2:
+        return None
+    try:
+        lat_value = float(pieces[0])
+        lon_value = float(pieces[1])
+    except ValueError:
+        return None
+    if not (-90 <= lat_value <= 90 and -180 <= lon_value <= 180):
+        return None
+    return lat_value, lon_value
+
+def location_to_pixel(transform, crs, lat, lon):
+    if transform is None or crs is None:
+        return None
+    try:
+        from rasterio.warp import transform as warp_points
+
+        xs, ys = warp_points("EPSG:4326", crs, [lon], [lat])
+        col_pos, row_pos = ~transform * (xs[0], ys[0])
+        return float(row_pos), float(col_pos)
+    except Exception:
+        return None
+
+def aster_tile_name(lat, lon):
+    lat_floor = math.floor(lat)
+    lon_floor = math.floor(lon)
+    lat_part = f"{'N' if lat_floor >= 0 else 'S'}{abs(lat_floor):02d}"
+    lon_part = f"{'E' if lon_floor >= 0 else 'W'}{abs(lon_floor):03d}"
+    return lat_part + lon_part
+
+def crop_window_for_pixel(row_pos, col_pos, window, total_rows, total_cols):
+    window_rows = int(min(window, total_rows))
+    window_cols = int(min(window, total_cols))
+    row_start = int(round(row_pos)) - window_rows // 2
+    col_start = int(round(col_pos)) - window_cols // 2
+    row_start = max(0, min(row_start, total_rows - window_rows))
+    col_start = max(0, min(col_start, total_cols - window_cols))
+    return row_start, row_start + window_rows, col_start, col_start + window_cols
+
+def jump_to_location(transform, crs, total_rows, total_cols, file_name):
+    parsed = parse_lat_lon(st.session_state.get("jump_coords", ""))
+    if parsed is None:
+        st.session_state["jump_message"] = (
+            file_name,
+            "error",
+            "Type the location as `latitude, longitude`, for example `37.5665, 126.9780`.",
+        )
+        return
+
+    lat_value, lon_value = parsed
+    pixel = location_to_pixel(transform, crs, lat_value, lon_value)
+    if pixel is None:
+        st.session_state["jump_message"] = (
+            file_name,
+            "error",
+            "This file has no usable location information, so it cannot be searched by coordinates.",
+        )
+        return
+
+    row_pos, col_pos = pixel
+    if not (0 <= row_pos < total_rows and 0 <= col_pos < total_cols):
+        directions = []
+        if row_pos < 0:
+            directions.append("north")
+        elif row_pos >= total_rows:
+            directions.append("south")
+        if col_pos < 0:
+            directions.append("west")
+        elif col_pos >= total_cols:
+            directions.append("east")
+        st.session_state["jump_message"] = (
+            file_name,
+            "error",
+            f"That point is outside this file (it lies to the {' and '.join(directions)}). "
+            f"If this is an ASTER GDEM tile, you need the tile named {aster_tile_name(lat_value, lon_value)}.",
+        )
+        return
+
+    window = int(st.session_state.get("jump_size", 80))
+    row_start, row_end, col_start, col_end = crop_window_for_pixel(row_pos, col_pos, window, total_rows, total_cols)
+    for prefix, value in (
+        ("gt_r_start", row_start),
+        ("gt_r_end", row_end),
+        ("gt_c_start", col_start),
+        ("gt_c_end", col_end),
+    ):
+        st.session_state[f"{prefix}_num"] = value
+        st.session_state[f"{prefix}_sld"] = value
+
+    st.session_state["jump_message"] = (
+        file_name,
+        "success",
+        f"Cropped to rows {row_start}–{row_end} and columns {col_start}–{col_end}, "
+        f"centered on row {row_pos:.1f}, column {col_pos:.1f}.",
+    )
+
 with st.sidebar:
     st.header("1. Elevation Data")
     user_file = st.file_uploader(
@@ -510,7 +608,34 @@ try:
         with st.sidebar:
             st.subheader("GeoTIFF Crop & Stride")
             st.caption(f"Full raster size: `{total_rows} rows × {total_cols} cols`")
-
+            st.subheader("Jump to a Location")
+            st.text_input(
+                "Latitude, longitude",
+                key="jump_coords",
+                placeholder="37.5665, 126.9780",
+                help="Paste coordinates copied from Google Maps (right-click a spot, then click the numbers).",
+            )
+            st.number_input(
+                "Window size (cells)",
+                min_value=10,
+                max_value=500,
+                value=80,
+                step=10,
+                key="jump_size",
+                help="How many cells wide and tall the crop should be around the location.",
+            )
+            st.button(
+                "Center crop on this location",
+                on_click=jump_to_location,
+                args=(tiff_transform, tiff_crs, total_rows, total_cols, user_file.name),
+            )
+            jump_message = st.session_state.get("jump_message")
+            if jump_message is not None and jump_message[0] == user_file.name:
+                if jump_message[1] == "success":
+                    st.success(jump_message[2])
+                else:
+                    st.warning(jump_message[2])
+            
             row_from = linked_input(
                 "Row Start (Top Crop)",
                 0,
